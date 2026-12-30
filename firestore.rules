@@ -1,0 +1,81 @@
+rules_version = '2';
+
+// WealthWisdom (finance2) Firestore 安全規則
+//
+// 設計原則：
+// 1. 預設拒絕所有未明確授權之存取 (Default Deny)。
+// 2. 使用者私人資料 (/users/{userId}/**) 僅允許「已登入且 uid 完全相符」的使用者本人讀寫。
+//    即使是教授帳號 (willy117@gmail.com) 也無法存取他人的私人財務資料。
+// 3. 獨立示範資料 (/sharedDemos/{demoId}) 與私人資料完全隔離：
+//    - 僅允許資料建立者 (ownerUid) 新增、修改、刪除。
+//    - 僅允許「建立者本人」或「email 已驗證且列於 allowedViewers 之帳號
+//      (例如 willy117@gmail.com)」唯讀存取，且該文件必須標記 isDemo == true。
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAllowedDemoViewer() {
+      return resource.data.isDemo == true
+        && resource.data.allowedViewers is list
+        && hasVerifiedEmail()
+        && request.auth.token.email.lower() in resource.data.allowedViewers;
+    }
+
+    // ---------------------------------------------------------
+    // 1. 私人財務資料（嚴格隔離，僅限本人讀寫）
+    // ---------------------------------------------------------
+    match /users/{userId} {
+      allow read, write: if isOwner(userId);
+
+      // 帳戶、交易、預算、目標、股票交易、外幣資產、分期付款、設定等所有子集合
+      match /{subcollection}/{docId} {
+        allow read, write: if isOwner(userId);
+      }
+    }
+
+    // ---------------------------------------------------------
+    // 2. 獨立授權展示資料（教授 willy117@gmail.com 唯讀）
+    // ---------------------------------------------------------
+    match /sharedDemos/{demoId} {
+      allow read: if isSignedIn() && (
+        resource.data.ownerUid == request.auth.uid ||
+        isAllowedDemoViewer()
+      );
+
+      allow create: if isSignedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.isDemo == true
+        && request.resource.data.allowedViewers is list;
+
+      allow update: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.isDemo == true
+        && request.resource.data.allowedViewers is list;
+
+      allow delete: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------
+    // 3. 預設拒絕其他所有路徑
+    // ---------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
